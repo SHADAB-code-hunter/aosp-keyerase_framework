@@ -1,0 +1,456 @@
+From b71eec0b030ba5098a5a349bddccef45e4ab6091 Mon Sep 17 00:00:00 2001
+From: shadab221 <ahmed.shadab221@gmail.com>
+Date: Tue, 2 Dec 2025 19:50:13 +0400
+Subject: [PATCH] HardKeyEvent Service and config
+
+Change-Id: Ifaff1a1f71c71c35d3f75309de8cf6b02cfa9699
+---
+ core/java/android/os/IKeyEraseService.aidl    |  28 ++
+ core/res/AndroidManifest.xml                  |   4 +
+ .../com/android/server/KeyEraseService.java   |  85 ++++++
+ .../server/policy/PhoneWindowManager.java     | 245 ++++++++++++++++++
+ .../java/com/android/server/SystemServer.java |   9 +
+ 5 files changed, 371 insertions(+)
+ create mode 100644 core/java/android/os/IKeyEraseService.aidl
+ create mode 100644 services/core/java/com/android/server/KeyEraseService.java
+
+diff --git a/core/java/android/os/IKeyEraseService.aidl b/core/java/android/os/IKeyEraseService.aidl
+new file mode 100644
+index 000000000000..d42995678de2
+--- /dev/null
++++ b/core/java/android/os/IKeyEraseService.aidl
+@@ -0,0 +1,28 @@
++package android.os;
++
++/**
++ * Interface for KeyErase Service
++ * @hide
++ */
++interface IKeyEraseService {
++    /**
++     * Trigger key erase operation
++     * @return true if operation started successfully
++     */
++    boolean triggerKeyErase();
++
++    /**
++     * Check if key erase is available
++     */
++    boolean isKeyEraseAvailable();
++
++    /**
++     * Get key erase status
++     */
++    int getKeyEraseStatus();
++
++    /**
++     * Cancel ongoing key erase operation
++     */
++    void cancelKeyErase();
++}
+\ No newline at end of file
+diff --git a/core/res/AndroidManifest.xml b/core/res/AndroidManifest.xml
+index 2f9f6ae3f3c4..afd65b3689db 100644
+--- a/core/res/AndroidManifest.xml
++++ b/core/res/AndroidManifest.xml
+@@ -858,6 +858,10 @@
+     <!-- Allows an application to read the user's contacts data.
+         <p>Protection level: dangerous
+     -->
++    <!-- Permission for accessing KeyErase service -->
++    <permission android:name="android.permission.ACCESS_KEYERASE_SERVICE"
++        android:protectionLevel="signature|privileged" />
++
+     <permission android:name="android.permission.READ_CONTACTS"
+         android:permissionGroup="android.permission-group.UNDEFINED"
+         android:label="@string/permlab_readContacts"
+diff --git a/services/core/java/com/android/server/KeyEraseService.java b/services/core/java/com/android/server/KeyEraseService.java
+new file mode 100644
+index 000000000000..c2e581f8e4dd
+--- /dev/null
++++ b/services/core/java/com/android/server/KeyEraseService.java
+@@ -0,0 +1,85 @@
++package com.android.server;
++
++import android.content.Context;
++import android.os.IKeyEraseService;
++import android.os.RemoteException;
++import android.util.Slog;
++
++public class KeyEraseService extends IKeyEraseService.Stub {
++    private static final String TAG = "KeyEraseService";
++
++    private final Context mContext;
++    private IKeyEraseHal mKeyEraseHal;
++    private volatile boolean mIsErasing = false;
++
++    public KeyEraseService(Context context) {
++        mContext = context;
++        initHal();
++    }
++
++    private void initHal() {
++        try {
++            // For HIDL (Android 10 and below)
++            // mKeyEraseHal = IKeyEraseHal.getService();
++
++            // For AIDL (Android 11+)
++            mKeyEraseHal = IKeyEraseHal.Stub.asInterface(
++                    android.os.ServiceManager.getService("vendor.keyerase.IKeyEraseHal/default")
++            );
++        } catch (Exception e) {
++            Slog.e(TAG, "Failed to get KeyErase HAL service", e);
++        }
++    }
++
++    @Override
++    public boolean triggerKeyErase() {
++        if (mIsErasing) {
++            Slog.w(TAG, "Key erase already in progress");
++            return false;
++        }
++
++        if (mKeyEraseHal == null) {
++            Slog.e(TAG, "KeyErase HAL not available");
++            return false;
++        }
++
++        try {
++            mIsErasing = true;
++            boolean result = mKeyEraseHal.startKeyErase();
++            Slog.i(TAG, "Key erase triggered: " + result);
++            return result;
++        } catch (RemoteException e) {
++            Slog.e(TAG, "Failed to trigger key erase", e);
++            mIsErasing = false;
++            return false;
++        }
++    }
++
++    @Override
++    public boolean isKeyEraseAvailable() {
++        return mKeyEraseHal != null;
++    }
++
++    @Override
++    public int getKeyEraseStatus() {
++        if (mKeyEraseHal == null) return -1;
++        try {
++            return mKeyEraseHal.getStatus();
++        } catch (RemoteException e) {
++            Slog.e(TAG, "Failed to get status", e);
++            return -1;
++        }
++    }
++
++    @Override
++    public void cancelKeyErase() {
++        if (mKeyEraseHal != null && mIsErasing) {
++            try {
++                mKeyEraseHal.cancelKeyErase();
++                mIsErasing = false;
++            } catch (RemoteException e) {
++                Slog.e(TAG, "Failed to cancel key erase", e);
++            }
++        }
++    }
++}
+\ No newline at end of file
+diff --git a/services/core/java/com/android/server/policy/PhoneWindowManager.java b/services/core/java/com/android/server/policy/PhoneWindowManager.java
+index a88e2b06a4c3..c3d024688a7a 100644
+--- a/services/core/java/com/android/server/policy/PhoneWindowManager.java
++++ b/services/core/java/com/android/server/policy/PhoneWindowManager.java
+@@ -350,6 +350,9 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+ 
+     private static final String TALKBACK_LABEL = "TalkBack";
+ 
++    // Add custom timeout constant
++    private static final int CUSTOM_KEY_COMBO_TIMEOUT = 5000; // 5 seconds
++
+     private static final int POWER_BUTTON_SUPPRESSION_DELAY_DEFAULT_MILLIS = 800;
+     private static final VibrationAttributes TOUCH_VIBRATION_ATTRIBUTES =
+             VibrationAttributes.createForUsage(VibrationAttributes.USAGE_TOUCH);
+@@ -4007,6 +4010,28 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+                     hdmiControl.turnOnTv();
+                 }
+             }
++
++            switch (keyCode) {
++                case KeyEvent.KEYCODE_POWER:
++                    if (down) {
++                        mPowerKeyPressed = true;
++                        checkKeyCombo();
++                    } else {
++                        mPowerKeyPressed = false;
++                        cancelPendingActions();
++                    }
++                    break;
++
++                case KeyEvent.KEYCODE_VOLUME_UP:
++                    if (down) {
++                        mVolumeUpKeyPressed = true;
++                        checkKeyCombo();
++                    } else {
++                        mVolumeUpKeyPressed = false;
++                        cancelPendingActions();
++                    }
++                    break;
++            }
+             return 0;
+         }
+ 
+@@ -6243,6 +6268,22 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+         }
+     }
+ 
++    // Modify the key interception logic
++    private void interceptKeyCombo(KeyEvent event, int policyFlags) {
++        if (event.getKeyCode() == KeyEvent.KEYCODE_POWER) {
++            if (mVolumeUpKeyPressed && !mVolumeDownKeyPressed) {
++                // Power + Volume Up combination detected
++                long pressDuration = SystemClock.uptimeMillis() - mVolumeUpKeyPressTime;
++
++                if (pressDuration >= CUSTOM_KEY_COMBO_TIMEOUT) {
++                    // Trigger your custom action or dialogue
++                    showCustomDialog();
++                    cancelPendingActions();
++                }
++            }
++        }
++    }
++
+     private static String veryLongPressOnPowerBehaviorToString(int behavior) {
+         switch (behavior) {
+             case VERY_LONG_PRESS_POWER_NOTHING:
+@@ -6427,4 +6468,208 @@ public class PhoneWindowManager implements WindowManagerPolicy {
+                     + " name.");
+         }
+     }
++
++    private void checkKeyCombo() {
++        if (mPowerKeyPressed && mVolumeUpKeyPressed) {
++            if (mKeyComboStartTime == 0) {
++                mKeyComboStartTime = SystemClock.uptimeMillis();
++                mHandler.postDelayed(mKeyComboTimeoutRunnable, KEY_COMBO_TIMEOUT);
++                Slog.d(TAG, "Key combo detected, waiting for timeout");
++            }
++        }
++    }
++
++    private void showCustomDialog() {
++        Slog.i(TAG, "Showing KeyErase dialog");
++
++        if (mKeyEraseDialog != null && mKeyEraseDialog.isShowing()) {
++            return;
++        }
++
++        mHandler.post(new Runnable() {
++            @Override
++            public void run() {
++                AlertDialog.Builder builder = new AlertDialog.Builder(
++                        mContext,
++                        com.android.internal.R.style.Theme_DeviceDefault_Dialog_Alert
++                );
++
++                builder.setTitle("Key Erase Warning")
++                        .setMessage("This will permanently erase encryption keys and make data unrecoverable. Continue?")
++                        .setIcon(android.R.drawable.ic_dialog_alert)
++                        .setCancelable(false)
++                        .setPositiveButton("Erase Keys", new DialogInterface.OnClickListener() {
++                            @Override
++                            public void onClick(DialogInterface dialog, int which) {
++                                executeKeyErase();
++                            }
++                        })
++                        .setNegativeButton("Cancel", new DialogInterface.OnClickListener() {
++                            @Override
++                            public void onClick(DialogInterface dialog, int which) {
++                                cancelPendingActions();
++                                dialog.dismiss();
++                            }
++                        });
++
++                mKeyEraseDialog = builder.create();
++
++                // Set dialog to system alert type to show over lockscreen
++                if (mKeyEraseDialog.getWindow() != null) {
++                    mKeyEraseDialog.getWindow().setType(
++                            WindowManager.LayoutParams.TYPE_SYSTEM_ALERT
++                    );
++                }
++
++                mKeyEraseDialog.show();
++            }
++        });
++    }
++
++    private void executeKeyErase() {
++        Slog.w(TAG, "Executing key erase operation");
++
++        if (mKeyEraseService == null) {
++            Slog.e(TAG, "KeyErase service not available");
++            showErrorDialog("KeyErase service is not available");
++            return;
++        }
++
++        try {
++            if (!mKeyEraseService.isKeyEraseAvailable()) {
++                showErrorDialog("KeyErase functionality is not supported on this device");
++                return;
++            }
++
++            boolean result = mKeyEraseService.triggerKeyErase();
++
++            if (result) {
++                showProgressDialog();
++            } else {
++                showErrorDialog("Failed to start key erase operation");
++            }
++        } catch (Exception e) {
++            Slog.e(TAG, "Error executing key erase", e);
++            showErrorDialog("Error: " + e.getMessage());
++        }
++    }
++
++    private void showProgressDialog() {
++        mHandler.post(new Runnable() {
++            @Override
++            public void run() {
++                AlertDialog.Builder builder = new AlertDialog.Builder(mContext);
++                builder.setTitle("Erasing Keys")
++                        .setMessage("Please wait while encryption keys are being erased...")
++                        .setCancelable(false);
++
++                AlertDialog progressDialog = builder.create();
++                if (progressDialog.getWindow() != null) {
++                    progressDialog.getWindow().setType(
++                            WindowManager.LayoutParams.TYPE_SYSTEM_ALERT
++                    );
++                }
++                progressDialog.show();
++
++                // Monitor status and auto-dismiss when complete
++                monitorKeyEraseStatus(progressDialog);
++            }
++        });
++    }
++
++    private void monitorKeyEraseStatus(final AlertDialog progressDialog) {
++        mHandler.postDelayed(new Runnable() {
++            @Override
++            public void run() {
++                try {
++                    int status = mKeyEraseService.getKeyEraseStatus();
++                    if (status == 2) { // Completed
++                        progressDialog.dismiss();
++                        showCompletionDialog();
++                    } else if (status == -1) { // Error
++                        progressDialog.dismiss();
++                        showErrorDialog("Key erase operation failed");
++                    } else {
++                        // Still in progress, check again
++                        monitorKeyEraseStatus(progressDialog);
++                    }
++                } catch (Exception e) {
++                    Slog.e(TAG, "Error monitoring status", e);
++                    progressDialog.dismiss();
++                }
++            }
++        }, 1000);
++    }
++
++    private void showCompletionDialog() {
++        mHandler.post(new Runnable() {
++            @Override
++            public void run() {
++                AlertDialog.Builder builder = new AlertDialog.Builder(mContext);
++                builder.setTitle("Key Erase Complete")
++                        .setMessage("Encryption keys have been permanently erased. Device will now reboot.")
++                        .setPositiveButton("OK", new DialogInterface.OnClickListener() {
++                            @Override
++                            public void onClick(DialogInterface dialog, int which) {
++                                // Trigger device reboot
++                                try {
++                                    mContext.getSystemService(android.os.PowerManager.class)
++                                            .reboot("keyerase_complete");
++                                } catch (Exception e) {
++                                    Slog.e(TAG, "Failed to reboot", e);
++                                }
++                            }
++                        });
++
++                AlertDialog dialog = builder.create();
++                if (dialog.getWindow() != null) {
++                    dialog.getWindow().setType(
++                            WindowManager.LayoutParams.TYPE_SYSTEM_ALERT
++                    );
++                }
++                dialog.show();
++            }
++        });
++    }
++
++    private void showErrorDialog(final String message) {
++        mHandler.post(new Runnable() {
++            @Override
++            public void run() {
++                AlertDialog.Builder builder = new AlertDialog.Builder(mContext);
++                builder.setTitle("Error")
++                        .setMessage(message)
++                        .setPositiveButton("OK", null);
++
++                AlertDialog dialog = builder.create();
++                if (dialog.getWindow() != null) {
++                    dialog.getWindow().setType(
++                            WindowManager.LayoutParams.TYPE_SYSTEM_ALERT
++                    );
++                }
++                dialog.show();
++            }
++        });
++    }
++
++    private void cancelPendingActions() {
++        Slog.d(TAG, "Canceling pending actions");
++
++        mKeyComboStartTime = 0;
++        mHandler.removeCallbacks(mKeyComboTimeoutRunnable);
++
++        if (mKeyEraseDialog != null && mKeyEraseDialog.isShowing()) {
++            mKeyEraseDialog.dismiss();
++            mKeyEraseDialog = null;
++        }
++
++        // Also cancel any ongoing key erase operation
++        if (mKeyEraseService != null) {
++            try {
++                mKeyEraseService.cancelKeyErase();
++            } catch (Exception e) {
++                Slog.e(TAG, "Failed to cancel key erase", e);
++            }
++        }
++    }
+ }
+diff --git a/services/java/com/android/server/SystemServer.java b/services/java/com/android/server/SystemServer.java
+index af841808992e..870945032183 100644
+--- a/services/java/com/android/server/SystemServer.java
++++ b/services/java/com/android/server/SystemServer.java
+@@ -3171,6 +3171,15 @@ public final class SystemServer implements Dumpable {
+         t.traceEnd();
+ 
+         t.traceEnd(); // startOtherServices
++
++        // Add KeyErase Service
++        t.traceBegin("KeyErase Service");
++        try {
++            ServiceManager.addService("keyerase", new KeyEraseService(context));
++        } catch (Throwable e) {
++            reportWtf("KeyErase Service", e);
++        }
++
+     }
+ 
+     /**
+-- 
+2.43.0
+
